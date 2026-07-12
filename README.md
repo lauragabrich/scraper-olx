@@ -1,34 +1,52 @@
-# Scraper OLX Imóveis
+# Scraper OLX Imóveis - Brasil
 
-Coleta anúncios de imóveis da OLX via scraping HTML + JSON-LD.
+Coleta anúncios via estratégia Sitemap → Regiões → Paginação → Anúncio individual.
 
-## Como funciona
+## Estratégia (3 fases)
 
-1. Acessa páginas de listagem por estado
-2. Extrai links de anúncios individuais
-3. Para cada anúncio, extrai dados via JSON-LD estruturado
-4. Salva no Turso (banco separado)
-5. Roda automaticamente via GitHub Actions a cada 6h
+### Fase 1a: Sitemap → URLs de regiões
+```
+/{uf}/sitemap_index.xml → sub-sitemaps → URLs de busca por região
+Ex: /imoveis/venda/estado-rj/zona-sul
+    /imoveis/venda/estado-sp/grande-campinas
+```
+O sitemap lista todas as regiões geográficas. Cada região tem poucos resultados → sem limite de paginação.
+
+### Fase 1b: Paginação por região → links de anúncios
+```
+/imoveis/venda/estado-rj/zona-sul?o=1
+/imoveis/venda/estado-rj/zona-sul?o=2
+...
+```
+Extrai links e datas de publicação (`listTime`) do `__NEXT_DATA__`.
+
+### Fase 2: Scraping individual
+Visita cada anúncio e extrai dados completos do:
+1. `initial-data` (payload mais completo)
+2. `__NEXT_DATA__` (fallback)
+3. JSON-LD (último recurso)
 
 ## Dados coletados
 
 - Preço, condomínio, IPTU, preço/m²
 - Área, quartos, banheiros, vagas, tipo
-- Bairro, cidade, estado, CEP
+- Bairro, cidade, estado, CEP, coordenadas
 - Título, descrição, fotos
-- JSON bruto completo (raw_json)
+- **Data de publicação** (via listTime do __NEXT_DATA__)
+- Nome do anunciante
+- JSON parcial como backup
 
 ## Uso
 
 ```bash
 pip install -r requirements.txt
-python main.py --estado SP --limit 10
-python main.py --all-estados
+python main.py --uf SP --limit 10
+python main.py --all
 ```
 
-## Limitações
+## Vantagens dessa abordagem
 
-- OLX usa Cloudflare — pode bloquear após muitas requests
-- Datas de publicação não disponíveis (OLX esconde)
-- ~100 páginas visíveis por estado (~3.000 anúncios/estado)
-- Scraping individual é lento (~3-5s por anúncio)
+- Sem limite de paginação (cada região tem poucos resultados)
+- Data de publicação disponível (via listTime)
+- Cobertura completa por região geográfica
+- Não depende de Selenium (cloudscraper puro)

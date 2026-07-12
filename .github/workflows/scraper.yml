@@ -5,12 +5,12 @@ on:
     - cron: '30 */6 * * *'
   workflow_dispatch:
     inputs:
-      estado:
-        description: 'Estado (ex: SP, RJ ou ALL)'
+      uf:
+        description: 'UF (ex: SP, RJ ou ALL)'
         required: false
         default: 'ALL'
       limit:
-        description: 'Limite por estado (vazio = sem limite)'
+        description: 'Limite (vazio = sem limite)'
         required: false
         default: ''
 
@@ -18,6 +18,9 @@ jobs:
   scrape:
     runs-on: ubuntu-latest
     timeout-minutes: 350
+    concurrency:
+      group: scraper-olx
+      cancel-in-progress: false
 
     steps:
       - uses: actions/checkout@v4
@@ -25,26 +28,27 @@ jobs:
         with:
           python-version: '3.12'
 
-      - run: pip install -r requirements.txt
+      - name: Instalar Chrome
+        run: |
+          wget -q -O - https://dl.google.com/linux/linux_signing_key.pub | sudo apt-key add -
+          echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" | sudo tee /etc/apt/sources.list.d/google-chrome.list
+          sudo apt-get update
+          sudo apt-get install -y google-chrome-stable
 
-      - uses: actions/cache@v4
-        with:
-          path: progress.json
-          key: olx-progress-${{ github.run_id }}
-          restore-keys: olx-progress-
+      - run: pip install -r requirements.txt
 
       - name: Rodar scraper
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
         run: |
-          ESTADO="${{ github.event.inputs.estado || 'ALL' }}"
+          UF="${{ github.event.inputs.uf || 'ALL' }}"
           LIMIT="${{ github.event.inputs.limit }}"
 
-          if [ "$ESTADO" = "ALL" ]; then
-            CMD="python main.py --all-estados"
+          if [ "$UF" = "ALL" ]; then
+            CMD="python main.py --all"
           else
-            CMD="python main.py --estado $ESTADO"
+            CMD="python main.py --uf $UF"
           fi
 
           if [ -n "$LIMIT" ]; then
@@ -53,9 +57,3 @@ jobs:
 
           echo "Executando: $CMD"
           $CMD
-
-      - if: always()
-        uses: actions/cache/save@v4
-        with:
-          path: progress.json
-          key: olx-progress-${{ github.run_id }}

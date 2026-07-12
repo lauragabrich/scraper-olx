@@ -1,211 +1,310 @@
-import re
+"""
+Scraper OLX Brasil — Sitemap (regiões) + cloudscraper (busca) + Selenium (anúncios).
+
+Fase 1a: sitemap → regiões
+Fase 1b: cloudscraper → pagina regiões → links de anúncios
+Fase 2:  Selenium → visita anúncio → extrai initial-data / JSON-LD
+"""
+
+import gzip
+import html as html_module
 import json
+import re
 import time
 import random
-import cloudscraper
+import logging
+from xml.etree import ElementTree
+from datetime import datetime, timezone
 from bs4 import BeautifulSoup
-from tqdm import tqdm
-from config import USER_AGENTS, ESTADOS_URL, REQUEST_DELAY_MIN, REQUEST_DELAY_MAX
+import cloudscraper
+from browser import create_driver, fetch_page, is_expired
 from database import Database
+
+logger = logging.getLogger(__name__)
 
 
 class OLXScraper:
-    """Scraper OLX - coleta via listagem + JSON-LD individual."""
+    """Scraper OLX via sitemap + Selenium."""
+
+    ALL_UFS = [
+        "ac", "al", "am", "ap", "ba", "ce", "df", "es", "go", "ma",
+        "mg", "ms", "mt", "pa", "pb", "pe", "pi", "pr", "rj", "rn",
+        "ro", "rr", "rs", "sc", "se", "sp", "to",
+    ]
 
     def __init__(self):
         self.db = Database()
-        self.scraper = cloudscraper.create_scraper(
+        self.cs = cloudscraper.create_scraper(
             browser={"browser": "chrome", "platform": "windows", "mobile": False}
         )
+        self.cs.headers.update({"Accept-Language": "pt-BR,pt;q=0.9"})
+        self.driver = None
 
-    def _wait(self):
-        time.sleep(random.uniform(REQUEST_DELAY_MIN, REQUEST_DELAY_MAX))
+    def _get_driver(self):
+        """Lazy init do Selenium driver."""
+        if not self.driver:
+            print("[OLX] Iniciando Chrome...", flush=True)
+            self.driver = create_driver(headless=True)
+        return self.driver
 
-    def _get_headers(self):
-        return {
-            "User-Agent": random.choice(USER_AGENTS),
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "pt-BR,pt;q=0.9",
-        }
+    def close(self):
+        """Fecha o driver."""
+        if self.driver:
+            self.driver.quit()
+            self.driver = None
 
-    def get_listing_links(self, estado: str, page: int) -> list[str]:
-        """Pega links de anúncios de uma página de listagem."""
-        estado_slug = ESTADOS_URL.get(estado.upper(), f"estado-{estado.lower()}")
-        if page == 1:
-            url = f"https://www.olx.com.br/imoveis/venda/{estado_slug}"
-        else:
-            url = f"https://www.olx.com.br/imoveis/venda/{estado_slug}?o={page}"
+    def _wait(self, min_s=0.5, max_s=1.5):
+        time.sleep(random.uniform(min_s, max_s))
 
-        self._wait()
+    def _fetch_cs(self, url: str, retries: int = 2) -> str | None:
+        """GET com cloudscraper (para sitemaps e listagens)."""
+        for attempt in range(1, retries + 1):
+            try:
+                self._wait(0.3, 1.0)
+                resp = self.cs.get(url, timeout=20)
+                resp.raise_for_status()
+                if url.endswith(".gz"):
+                    return gzip.decompress(resp.content).decode("utf-8")
+                return resp.text
+            except Exception:
+                if attempt < retries:
+                    time.sleep(2 ** attempt)
+        return None
+
+    # ─── Fase 1a: Sitemap → regiões ──────────────────────────────
+
+    def _parse_locs(self, xml: str) -> list[str]:
         try:
-            r = self.scraper.get(url, headers=self._get_headers(), timeout=20)
-            if r.status_code != 200:
-                return []
-        except Exception:
+            root = ElementTree.fromstring(xml)
+        except ElementTree.ParseError:
+            return []
+        ns = "http://www.sitemaps.org/schemas/sitemap/0.9"
+        return [el.text.strip() for el in root.findall(f".//{{{ns}}}loc") if el.text]
+
+    def get_region_urls(self, uf: str, contract_type: str = "venda") -> list[str]:
+        """Sitemap do estado → URLs de busca de imóveis por região."""
+        index_url = f"https://www.olx.com.br/{uf.lower()}/sitemap_index.xml"
+        xml = self._fetch_cs(index_url)
+        if not xml:
             return []
 
-        links = re.findall(
-            r'href="(https://[^"]*olx\.com\.br/[^"]*imoveis[^"]*\d+)"',
-            r.text
-        )
-        links = list(set(links))
-        # Remove links da listagem
-        links = [l for l in links if "/venda/" not in l.split("imoveis/")[-1]]
-        return links
+        sub_urls = self._parse_locs(xml)
+        prefix = f"https://www.olx.com.br/imoveis/{contract_type}/"
 
-    def scrape_individual(self, url: str) -> dict | None:
-        """Scrape de um anúncio individual via JSON-LD."""
-        self._wait()
+        results = []
+        for sub_url in sub_urls:
+            sub_xml = self._fetch_cs(sub_url)
+            if not sub_xml:
+                continue
+            for loc in self._parse_locs(sub_xml):
+                if loc.startswith(prefix):
+                    results.append(loc)
+
+        print(f"[OLX] {uf.upper()}: {len(results)} regiões no sitemap", flush=True)
+        return results
+
+    # ─── Fase 1b: Paginação por região → links ───────────────────
+
+    def scrape_region(self, search_url: str) -> list[str]:
+        """Pagina uma região e extrai links de anúncios."""
+        all_links = set()
+        page = 1
+
+        while page <= 100:
+            url = f"{search_url}?o={page}"
+            html = self._fetch_cs(url)
+            if not html:
+                break
+
+            # Extrai links de anúncios (terminam com ID numérico, subdomínio regional)
+            links = re.findall(
+                r'href="(https://\w+\.olx\.com\.br/[^"]*imoveis[^"]*\d{6,})"', html
+            )
+            new_links = set(links) - all_links
+
+            if not new_links:
+                break
+
+            all_links.update(new_links)
+            page += 1
+
+        return list(all_links)
+
+    # ─── Fase 2: Selenium → anúncio individual ───────────────────
+
+    def scrape_listing(self, url: str) -> dict | None:
+        """Visita anúncio com Selenium e extrai dados completos."""
+        driver = self._get_driver()
+
         try:
-            r = self.scraper.get(url, headers=self._get_headers(), timeout=20)
-            if r.status_code != 200:
-                return None
-        except Exception:
+            html = fetch_page(driver, url)
+        except Exception as e:
+            print(f"[OLX] Erro Selenium {url}: {e}", flush=True)
             return None
 
-        html = r.text
+        if is_expired(html):
+            return {"portal": "olx", "url": url, "status_anuncio": "inactive"}
+
         soup = BeautifulSoup(html, "html.parser")
 
-        # Extrai JSON-LD
-        json_ld = None
+        # Tenta initial-data (mais completo)
+        data = self._extract_initial_data(soup)
+        if data:
+            return self._parse_ad(data, url)
+
+        # Tenta __NEXT_DATA__
+        match = re.search(
+            r'<script\s+id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL
+        )
+        if match:
+            try:
+                next_data = json.loads(match.group(1))
+                ad = next_data.get("props", {}).get("pageProps", {}).get("ad", {})
+                if ad:
+                    return self._parse_ad({"ad": ad}, url)
+            except json.JSONDecodeError:
+                pass
+
+        # Tenta JSON-LD
+        json_ld = self._extract_json_ld(soup)
+        if json_ld:
+            return self._parse_json_ld(json_ld, html, url)
+
+        return None
+
+    def _extract_initial_data(self, soup: BeautifulSoup) -> dict | None:
+        """Extrai initial-data (payload completo OLX)."""
+        tag = soup.find("script", {"id": "initial-data"})
+        if tag and tag.get("data-json"):
+            try:
+                raw = html_module.unescape(tag["data-json"])
+                return json.loads(raw)
+            except (json.JSONDecodeError, TypeError):
+                pass
+        return None
+
+    def _extract_json_ld(self, soup: BeautifulSoup) -> dict | None:
         for script in soup.find_all("script", {"type": "application/ld+json"}):
             try:
-                json_ld = json.loads(script.string)
-                break
+                return json.loads(script.string)
             except (json.JSONDecodeError, TypeError):
                 continue
+        return None
 
-        if not json_ld:
-            return None
+    # ─── Parsers ──────────────────────────────────────────────────
 
-        return self._parse(json_ld, html, url)
+    def _parse_ad(self, data: dict, url: str) -> dict:
+        """Parse do initial-data ou __NEXT_DATA__."""
+        ad = data.get("ad", data)
+        location = ad.get("location", {})
+        props = {p.get("name", ""): p.get("value", "") for p in ad.get("properties", [])}
 
-    def _parse(self, data: dict, html: str, url: str) -> dict | None:
-        """Parse JSON-LD + HTML do OLX."""
+        # Preço
+        price_str = str(ad.get("priceValue") or ad.get("price") or "")
+        price_str = price_str.replace("R$ ", "").replace(".", "").replace(",", ".")
         try:
-            obj = data.get("Object", {})
-            location = data.get("location", {}).get("address", {})
-            price_spec = data.get("priceSpecification", {})
+            preco = float(price_str) if price_str else None
+        except ValueError:
+            preco = None
 
-            # Preço
-            preco = price_spec.get("price") or data.get("offers", {}).get("price")
-            preco_val = float(preco) if preco else None
+        area = self._to_float(props.get("size"))
 
-            # Fotos
-            images = obj.get("image", [])
-            fotos = "|".join([img.get("contentUrl", "") for img in images if img.get("contentUrl")])
-            image_count = len(images)
-
-            # Descrição
-            descricao = obj.get("description", "")
-            descricao = re.sub(r'<br\s*/?>', '\n', descricao)
-            descricao = re.sub(r'<[^>]+>', '', descricao).strip()
-
-            # Detalhes do HTML
-            area = self._extract_number(r'(\d+)\s*m²', html)
-            quartos = self._extract_number(r'(\d+)\s*[Qq]uarto', html)
-            banheiros = self._extract_number(r'(\d+)\s*[Bb]anheiro', html)
-            vagas = self._extract_number(r'(\d+)\s*[Vv]aga', html)
-
-            # Condomínio e IPTU
-            condo = self._extract_price(r'[Cc]ondomínio.*?R\$\s*([\d.,]+)', html)
-            iptu = self._extract_price(r'IPTU.*?R\$\s*([\d.,]+)', html)
-
-            # Bairro do título
-            bairro = self._extract_bairro(html)
-
-            # Tipo
-            tipo = self._detect_tipo(obj.get("name", ""), url)
-
-            # Preço por m²
-            preco_por_m2 = round(preco_val / area, 2) if preco_val and area and area > 0 else None
-
-            # Raw JSON
-            raw_json = json.dumps(data, ensure_ascii=False)
-
-            return {
-                "portal": "olx",
-                "url": url,
-                "titulo": obj.get("name"),
-                "descricao": descricao or None,
-                "preco": preco_val,
-                "preco_condominio": condo,
-                "iptu": iptu,
-                "preco_por_m2": preco_por_m2,
-                "tipo": tipo,
-                "area_construida": area,
-                "quartos": quartos,
-                "banheiros": banheiros,
-                "vagas": vagas,
-                "bairro": bairro,
-                "cidade": location.get("addressLocality"),
-                "estado": location.get("addressRegion"),
-                "cep": location.get("postalCode"),
-                "fotos_urls": fotos or None,
-                "image_count": image_count,
-                "finalidade": "venda",
-                "raw_json": raw_json,
-            }
-        except Exception:
-            return None
-
-    def _extract_number(self, pattern: str, html: str) -> int | None:
-        match = re.search(pattern, html)
-        return int(match.group(1)) if match else None
-
-    def _extract_price(self, pattern: str, html: str) -> float | None:
-        match = re.search(pattern, html[:50000])
-        if match:
-            val = match.group(1).replace(".", "").replace(",", ".")
+        # Data
+        created = ""
+        if ad.get("listTime"):
             try:
-                return float(val)
-            except ValueError:
-                return None
-        return None
+                created = datetime.fromtimestamp(
+                    int(ad["listTime"]) / 1000, tz=timezone.utc
+                ).strftime("%Y-%m-%dT%H:%M:%SZ")
+            except (ValueError, OSError):
+                pass
 
-    def _extract_bairro(self, html: str) -> str | None:
-        match = re.search(r'<title>.*?-\s*([^,]+),\s*\w', html)
-        return match.group(1).strip() if match else None
+        # Fotos
+        images = ad.get("images", [])
+        fotos = "|".join([img.get("original", img.get("url", ""))
+                         for img in images if isinstance(img, dict)])
 
-    def _detect_tipo(self, name: str, url: str) -> str | None:
-        text = (name + " " + url).lower()
-        if "apartamento" in text: return "apartamento"
-        elif "casa" in text or "sobrado" in text: return "casa"
-        elif "terreno" in text or "lote" in text: return "terreno"
-        elif "kitnet" in text or "studio" in text: return "kitnet"
-        elif "cobertura" in text: return "cobertura"
-        elif "comercial" in text or "sala" in text or "loja" in text: return "comercial"
-        return None
+        return {
+            "portal": "olx",
+            "url": url,
+            "titulo": ad.get("subject"),
+            "descricao": (ad.get("body") or "")[:2000],
+            "preco": preco,
+            "tipo": (props.get("real_estate_type") or "").lower() or None,
+            "area_construida": area,
+            "area_terreno": self._to_float(props.get("land_area")),
+            "quartos": self._to_int(props.get("rooms")),
+            "suites": self._to_int(props.get("suites")),
+            "banheiros": self._to_int(props.get("bathrooms")),
+            "vagas": self._to_int(props.get("garage_spaces")),
+            "preco_condominio": self._to_float(props.get("condominio")),
+            "iptu": self._to_float(props.get("iptu")),
+            "preco_por_m2": round(preco / area, 2) if preco and area and area > 0 else None,
+            "rua": location.get("address"),
+            "bairro": location.get("neighbourhood"),
+            "cidade": location.get("municipality"),
+            "estado": location.get("uf"),
+            "cep": location.get("zipcode"),
+            "latitude": location.get("mapLati") or location.get("mapLat"),
+            "longitude": location.get("mapLong") or location.get("mapLng"),
+            "zona": location.get("zone"),
+            "fotos_urls": fotos or None,
+            "image_count": len(images),
+            "finalidade": "venda",
+            "data_publicacao": created or None,
+            "listing_id": str(ad.get("listId", "")) or None,
+            "anunciante_nome": ad.get("professionalAd", {}).get("name") if ad.get("professionalAd") else None,
+            "property_sub_type": props.get("real_estate_type"),
+            "contract_type": "SALE",
+            "status_anuncio": "active",
+            "raw_json": json.dumps(data, ensure_ascii=False)[:5000],
+        }
 
-    def run(self, estado: str, start_page: int = 1, max_pages: int = 100, limit: int = None):
-        """Roda scraping de um estado."""
-        print(f"\n{'='*50}")
-        print(f"OLX Scraper - Estado: {estado}")
-        print(f"{'='*50}\n")
+    def _parse_json_ld(self, data: dict, html: str, url: str) -> dict:
+        """Fallback: parse JSON-LD."""
+        obj = data.get("Object", {})
+        location = data.get("location", {}).get("address", {})
+        price_spec = data.get("priceSpecification", {})
+        preco = self._to_float(price_spec.get("price"))
 
-        saved = 0
-        consecutive_empty = 0
+        images = obj.get("image", [])
+        fotos = "|".join([img.get("contentUrl", "") for img in images if img.get("contentUrl")])
+        area = self._extract_int_html(r'(\d+)\s*m²', html)
 
-        for page in tqdm(range(start_page, start_page + max_pages), desc=f"[OLX-{estado}]"):
-            links = self.get_listing_links(estado, page)
+        return {
+            "portal": "olx",
+            "url": url,
+            "titulo": obj.get("name"),
+            "descricao": re.sub(r'<[^>]+>', '', obj.get("description", ""))[:2000],
+            "preco": preco,
+            "area_construida": area,
+            "quartos": self._extract_int_html(r'(\d+)\s*[Qq]uarto', html),
+            "banheiros": self._extract_int_html(r'(\d+)\s*[Bb]anheiro', html),
+            "vagas": self._extract_int_html(r'(\d+)\s*[Vv]aga', html),
+            "preco_por_m2": round(preco / area, 2) if preco and area and area > 0 else None,
+            "cidade": location.get("addressLocality"),
+            "estado": location.get("addressRegion"),
+            "cep": location.get("postalCode"),
+            "fotos_urls": fotos or None,
+            "image_count": len(images),
+            "finalidade": "venda",
+            "anunciante_nome": data.get("seller", {}).get("name"),
+            "status_anuncio": "active",
+            "raw_json": json.dumps(data, ensure_ascii=False)[:5000],
+        }
 
-            if not links:
-                consecutive_empty += 1
-                if consecutive_empty >= 3:
-                    print(f"\n[OLX] 3 páginas vazias, parando.")
-                    break
-                continue
+    # ─── Helpers ──────────────────────────────────────────────────
 
-            consecutive_empty = 0
+    def _to_float(self, val) -> float | None:
+        if not val: return None
+        try: return float(str(val).replace(".", "").replace(",", "."))
+        except ValueError: return None
 
-            for link in links:
-                data = self.scrape_individual(link)
-                if data and self.db.save_anuncio(data):
-                    saved += 1
+    def _to_int(self, val) -> int | None:
+        if not val: return None
+        m = re.search(r'(\d+)', str(val))
+        return int(m.group(1)) if m else None
 
-                if limit and saved >= limit:
-                    print(f"\n[OLX] Limite de {limit} atingido.")
-                    return saved, page + 1
-
-        print(f"\n[OLX-{estado}] Total: {saved} anúncios salvos")
-        return saved, -1
+    def _extract_int_html(self, pattern: str, html: str) -> int | None:
+        m = re.search(pattern, html)
+        return int(m.group(1)) if m else None

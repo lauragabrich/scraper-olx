@@ -1,84 +1,98 @@
 """
-Scraper OLX Imóveis - Brasil
-Coleta via scraping de listagem + JSON-LD individual.
+Scraper OLX Brasil — Sitemap + Regiões + Anúncios individuais.
 
 Uso:
-    python main.py --estado SP --limit 10
-    python main.py --all-estados
-    python main.py --all-estados --reset
+    python main.py --uf SP --limit 10
+    python main.py --all
 """
 
 import argparse
-import json
-import os
 from scraper import OLXScraper
-from config import ESTADOS_URL
-
-PROGRESS_FILE = "progress.json"
-
-
-def load_progress() -> dict:
-    if os.path.exists(PROGRESS_FILE):
-        with open(PROGRESS_FILE, "r") as f:
-            return json.load(f)
-    return {}
-
-
-def save_progress(progress: dict):
-    with open(PROGRESS_FILE, "w") as f:
-        json.dump(progress, f, indent=2)
 
 
 def main():
     parser = argparse.ArgumentParser(description="Scraper OLX Imóveis")
-    parser.add_argument("--estado", type=str, help="Estado (ex: SP, RJ, MG)")
-    parser.add_argument("--all-estados", action="store_true", help="Todos os estados")
-    parser.add_argument("--limit", type=int, help="Limite de anúncios por estado")
+    parser.add_argument("--uf", type=str, help="UF (ex: SP, RJ, MG)")
+    parser.add_argument("--all", action="store_true", help="Todos os estados")
+    parser.add_argument("--limit", type=int, help="Limite total de anúncios")
     parser.add_argument("--reset", action="store_true", help="Resetar progresso")
 
     args = parser.parse_args()
 
-    if not args.estado and not args.all_estados:
+    if not args.uf and not args.all:
         parser.print_help()
         return
 
-    if args.reset and os.path.exists(PROGRESS_FILE):
-        os.remove(PROGRESS_FILE)
-        print("[*] Progresso resetado")
-
     scraper = OLXScraper()
-    progress = load_progress()
+    db = scraper.db
 
-    if args.all_estados:
-        estados = list(ESTADOS_URL.keys())
-    else:
-        estados = [args.estado.upper()]
+    if args.reset:
+        for uf in scraper.ALL_UFS:
+            db.save_progress(uf.upper(), 1)
+        print("[*] Progresso resetado", flush=True)
 
+    ufs = scraper.ALL_UFS if args.all else [args.uf.lower()]
     total_saved = 0
 
-    for estado in estados:
-        start_page = progress.get(estado, 1)
-
-        if start_page == -1:
-            print(f"[{estado}] Já concluído, pulando...")
+    for uf in ufs:
+        progress = db.get_progress(uf.upper())
+        if progress == -1:
+            print(f"[{uf.upper()}] Concluído, pulando...", flush=True)
             continue
 
-        if start_page > 1:
-            print(f"[{estado}] Continuando da página {start_page}...")
+        print(f"\n{'='*50}", flush=True)
+        print(f"OLX - {uf.upper()}", flush=True)
+        print(f"{'='*50}", flush=True)
 
-        saved, last_page = scraper.run(
-            estado=estado,
-            start_page=start_page,
-            limit=args.limit,
-        )
-        total_saved += saved
+        # Fase 1a: sitemap → regiões
+        region_urls = scraper.get_region_urls(uf)
+        if not region_urls:
+            print(f"[{uf.upper()}] Sem regiões no sitemap, pulando...", flush=True)
+            db.save_progress(uf.upper(), -1)
+            continue
 
-        progress[estado] = last_page
-        save_progress(progress)
+        # Fase 1b: para cada região, pagina e coleta links
+        print(f"[{uf.upper()}] Fase 1b: paginando {len(region_urls)} regiões...", flush=True)
+        all_ad_links = []
+        seen_urls = set()
 
-    print(f"\n{'='*50}")
-    print(f"TOTAL GERAL: {total_saved} anúncios salvos no Turso")
-    print(f"{'='*50}")
+        for i, region_url in enumerate(region_urls):
+            links = scraper.scrape_region(region_url)
+            for link in links:
+                if link not in seen_urls:
+                    seen_urls.add(link)
+                    all_ad_links.append(link)
+
+            if (i + 1) % 10 == 0:
+                print(f"  Regiões: {i+1}/{len(region_urls)} | Links: {len(all_ad_links)}", flush=True)
+
+        print(f"[{uf.upper()}] {len(all_ad_links)} links únicos coletados", flush=True)
+
+        # Fase 2: scraping individual com Selenium
+        print(f"[{uf.upper()}] Fase 2: scraping individual...", flush=True)
+        saved = 0
+
+        for i, ad_url in enumerate(all_ad_links):
+            data = scraper.scrape_listing(ad_url)
+            if data and db.save_anuncio(data):
+                saved += 1
+                total_saved += 1
+
+            if (i + 1) % 10 == 0:
+                print(f"  Anúncios: {i+1}/{len(all_ad_links)} | Salvos: {saved}", flush=True)
+
+            if args.limit and total_saved >= args.limit:
+                print(f"\nLimite de {args.limit} atingido.", flush=True)
+                scraper.close()
+                return
+
+        db.save_progress(uf.upper(), -1)
+        print(f"[{uf.upper()}] Concluído: {saved} anúncios salvos", flush=True)
+
+    scraper.close()
+    print(f"\n{'='*50}", flush=True)
+    print(f"TOTAL: {total_saved} anúncios salvos", flush=True)
+    print(f"{'='*50}", flush=True)
 
 
 if __name__ == "__main__":
