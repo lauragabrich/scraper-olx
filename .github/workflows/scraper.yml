@@ -1,8 +1,6 @@
 name: Scraper OLX
 
 on:
-  schedule:
-    - cron: '30 */6 * * *'
   workflow_dispatch:
     inputs:
       uf:
