@@ -43,8 +43,11 @@ class OLXScraper:
     def _get_driver(self):
         """Lazy init do Selenium driver."""
         if not self.driver:
+            import os
             print("[OLX] Iniciando Chrome...", flush=True)
-            self.driver = create_driver(headless=True)
+            # Headless no CI, visível localmente
+            headless = os.getenv("CI", "") == "true"
+            self.driver = create_driver(headless=headless)
         return self.driver
 
     def close(self):
@@ -130,16 +133,14 @@ class OLXScraper:
         all_links = set()
         page = 1
 
-        while page <= 100:
+        while page <= 50:
             url = f"{search_url}?o={page}"
             html = self._fetch_selenium(url)
             if not html:
                 break
 
-            # Extrai links de anúncios
-            links = re.findall(
-                r'href="(https://\w+\.olx\.com\.br/[^"]*imoveis[^"]*\d{6,})"', html
-            )
+            # Links OLX: https://XX.olx.com.br/.../imoveis/...NUMERO
+            links = re.findall(r'href="(https://\w+\.olx\.com\.br/[^"]*\d{7,})"', html)
             new_links = set(links) - all_links
 
             if not new_links:
