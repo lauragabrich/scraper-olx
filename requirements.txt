@@ -9,3 +9,4 @@ cloudscraper==1.2.71
 selenium==4.25.0
 undetected-chromedriver==3.5.5
 webdriver-manager==4.0.2
+setuptools
