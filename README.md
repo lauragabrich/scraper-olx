@@ -1,76 +1,70 @@
-# Scraper OLX Imóveis - Brasil
+# Scraper OLX Imóveis - Brasil (execução local)
 
-Coleta todos os anúncios de venda de imóveis da OLX no Brasil via estratégia Sitemap → Regiões → Selenium.
+Coleta anúncios de venda da OLX via Sitemap (regiões) + Selenium com Chrome visível.
 
-## Abordagem técnica
+## Como rodar
 
-### Fase 1a: Sitemap → regiões geográficas (cloudscraper)
-
-O sitemap por estado (`/{uf}/sitemap_index.xml`) contém URLs de páginas de busca pré-configuradas por região:
-```
-/imoveis/venda/estado-rj/zona-sul
-/imoveis/venda/estado-sp/grande-campinas
-/imoveis/venda/estado-mg/belo-horizonte-e-regiao
+### 1. Clonar e instalar
+```bash
+git clone https://github.com/lauragabrich/scraper-olx.git
+cd scraper-olx
+pip install -r requirements.txt
 ```
 
-Cada região tem poucos resultados → sem limite de paginação.
+### 2. Criar arquivo .env
+```
+TURSO_DATABASE_URL=libsql://olx-lauragabrich.aws-us-west-2.turso.io
+TURSO_AUTH_TOKEN=seu-token-aqui
+```
 
-### Fase 1b: Paginação por região → links de anúncios (cloudscraper)
+### 3. Rodar
+```bash
+python main.py --uf SP --limit 10    # Teste com 10 anúncios
+python main.py --all                  # Todos os estados
+python main.py --uf RJ               # Só um estado
+```
 
-Para cada região, pagina (`?o=1`, `?o=2`...) e extrai links de anúncios individuais via regex no HTML.
+**Requisitos**: Chrome instalado, Python 3.11+
+
+## Como funciona
+
+### Fase 1a: Sitemap → regiões (cloudscraper)
+```
+/{uf}/sitemap_index.xml → sub-sitemaps → URLs de busca por região
+Ex: /imoveis/venda/estado-sp/grande-campinas
+```
+
+### Fase 1b: Paginação por região → links (Selenium)
+```
+/imoveis/venda/estado-sp/grande-campinas?o=1
+→ extrai links de anúncios individuais
+```
 
 ### Fase 2: Scraping individual (Selenium)
+```
+Visita cada anúncio → extrai initial-data (payload JSON completo)
+→ preço, área, quartos, coordenadas, data publicação, fotos, etc.
+```
 
-Visita cada anúncio com **undetected-chromedriver** (bypassa Cloudflare) e extrai o payload completo do:
-1. `initial-data` (script tag com data-json — mais completo)
-2. `__NEXT_DATA__` (fallback)
-3. JSON-LD (último recurso)
+## Por que execução local?
 
-### Por que Selenium?
+A OLX usa Cloudflare que bloqueia:
+- IPs de datacenter (GitHub Actions, VPS)
+- Chrome headless (sem janela)
 
-A OLX usa Cloudflare + renderização JavaScript. O `initial-data` (que contém TODOS os dados do anúncio incluindo coordenadas, data de publicação, tipo de imóvel, etc.) só aparece depois da execução do JavaScript — não é acessível com requests puro.
+Só funciona com Chrome visível + IP residencial.
 
 ## Dados coletados
 
-| Categoria | Campos |
-|-----------|--------|
-| Preço | preço, condomínio, IPTU, preço/m² |
-| Características | área construída, área terreno, quartos, suítes, banheiros, vagas, tipo |
-| Localização | rua, bairro, cidade, estado, CEP, latitude, longitude, zona |
-| Temporalidade | data de publicação (listTime), data de coleta |
-| Qualitativo | descrição, fotos, image_count |
-| Anunciante | nome, telefone |
-| Metadata | listing_id, property_sub_type, contract_type, status |
-| Backup | raw_json (primeiros 5KB do payload) |
-| Controle | imovel_disponivel, imovel_atualizado (preenchidos depois) |
+- Preço, condomínio, IPTU, preço/m²
+- Área, quartos, suítes, banheiros, vagas, tipo
+- Rua, bairro, cidade, estado, CEP, latitude, longitude, zona
+- Título, descrição, fotos, image_count
+- Data de publicação (listTime)
+- Nome do anunciante, listing_id
+- raw_json (backup)
+- imovel_disponivel, imovel_atualizado (controle)
 
-## Uso
+## Progresso
 
-```bash
-pip install -r requirements.txt
-python main.py --uf RJ --limit 10
-python main.py --all
-python main.py --all --reset
-```
-
-## GitHub Actions
-
-Roda a cada 6h automaticamente com Chrome headless.
-- Secrets: `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN`
-- Chrome é instalado automaticamente no runner
-- Concurrency garante que só uma execução roda por vez
-
-## Cobertura
-
-- ✅ 27 estados
-- ✅ Todas as regiões geográficas do sitemap (milhares por estado)
-- ✅ Sem limite de paginação (cada região é pequena)
-- ✅ Data de publicação via listTime
-- ✅ Coordenadas via mapLati/mapLong
-
-## Limitações
-
-- Selenium é mais lento (~3-5s por anúncio)
-- Chrome headless consome mais memória
-- Cloudflare pode eventualmente bloquear
-- OLX pode mudar a estrutura do HTML/JS sem aviso
+Salvo no banco Turso. Se parar (`Ctrl+C`), roda de novo e continua de onde parou.

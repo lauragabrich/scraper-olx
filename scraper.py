@@ -43,11 +43,8 @@ class OLXScraper:
     def _get_driver(self):
         """Lazy init do Selenium driver."""
         if not self.driver:
-            import os
             print("[OLX] Iniciando Chrome...", flush=True)
-            # Headless no CI, visível localmente
-            headless = os.getenv("CI", "") == "true"
-            self.driver = create_driver(headless=headless)
+            self.driver = create_driver(headless=False)
         return self.driver
 
     def close(self):

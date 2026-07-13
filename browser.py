@@ -7,8 +7,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 
 
-def create_driver(headless: bool = True) -> uc.Chrome:
-    """Cria driver Chrome não-detectável."""
+def create_driver(headless: bool = False) -> uc.Chrome:
+    """Cria driver Chrome não-detectável (visível para bypass Cloudflare)."""
     options = uc.ChromeOptions()
     if headless:
         options.add_argument("--headless=new")
@@ -17,6 +17,7 @@ def create_driver(headless: bool = True) -> uc.Chrome:
     options.add_argument("--disable-gpu")
     options.add_argument("--window-size=1920,1080")
     options.add_argument("--lang=pt-BR")
+    options.add_argument("--disable-blink-features=AutomationControlled")
 
     driver = uc.Chrome(options=options)
     return driver
