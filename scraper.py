@@ -57,7 +57,7 @@ class OLXScraper:
         time.sleep(random.uniform(min_s, max_s))
 
     def _fetch_cs(self, url: str, retries: int = 2) -> str | None:
-        """GET com cloudscraper (para sitemaps e listagens)."""
+        """GET com cloudscraper (para sitemaps XML - não protegidos por JS)."""
         for attempt in range(1, retries + 1):
             try:
                 self._wait(0.3, 1.0)
@@ -70,6 +70,16 @@ class OLXScraper:
                 if attempt < retries:
                     time.sleep(2 ** attempt)
         return None
+
+    def _fetch_selenium(self, url: str) -> str | None:
+        """GET com Selenium (para páginas protegidas por Cloudflare)."""
+        driver = self._get_driver()
+        try:
+            html = fetch_page(driver, url)
+            return html if html else None
+        except Exception as e:
+            print(f"[OLX] Erro Selenium fetch {url}: {e}", flush=True)
+            return None
 
     # ─── Fase 1a: Sitemap → regiões ──────────────────────────────
 
@@ -84,7 +94,14 @@ class OLXScraper:
     def get_region_urls(self, uf: str, contract_type: str = "venda") -> list[str]:
         """Sitemap do estado → URLs de busca de imóveis por região."""
         index_url = f"https://www.olx.com.br/{uf.lower()}/sitemap_index.xml"
+
+        # Tenta cloudscraper primeiro (mais rápido)
         xml = self._fetch_cs(index_url)
+        # Se falhar, tenta Selenium
+        if not xml:
+            print(f"[OLX] {uf.upper()}: cloudscraper falhou no sitemap, tentando Selenium...", flush=True)
+            xml = self._fetch_selenium(index_url)
+
         if not xml:
             return []
 
@@ -93,7 +110,10 @@ class OLXScraper:
 
         results = []
         for sub_url in sub_urls:
+            # Sub-sitemaps: tenta cloudscraper, fallback Selenium
             sub_xml = self._fetch_cs(sub_url)
+            if not sub_xml:
+                sub_xml = self._fetch_selenium(sub_url)
             if not sub_xml:
                 continue
             for loc in self._parse_locs(sub_xml):
@@ -106,17 +126,17 @@ class OLXScraper:
     # ─── Fase 1b: Paginação por região → links ───────────────────
 
     def scrape_region(self, search_url: str) -> list[str]:
-        """Pagina uma região e extrai links de anúncios."""
+        """Pagina uma região e extrai links de anúncios (Selenium)."""
         all_links = set()
         page = 1
 
         while page <= 100:
             url = f"{search_url}?o={page}"
-            html = self._fetch_cs(url)
+            html = self._fetch_selenium(url)
             if not html:
                 break
 
-            # Extrai links de anúncios (terminam com ID numérico, subdomínio regional)
+            # Extrai links de anúncios
             links = re.findall(
                 r'href="(https://\w+\.olx\.com\.br/[^"]*imoveis[^"]*\d{6,})"', html
             )
