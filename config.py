@@ -3,8 +3,10 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-TURSO_DATABASE_URL = os.getenv("TURSO_DATABASE_URL", "")
-TURSO_AUTH_TOKEN = os.getenv("TURSO_AUTH_TOKEN", "")
+AZURE_SQL_SERVER = os.getenv("AZURE_SQL_SERVER", "servidorimoveis.database.windows.net")
+AZURE_SQL_DATABASE = os.getenv("AZURE_SQL_DATABASE", "imoveis")
+AZURE_SQL_USER = os.getenv("AZURE_SQL_USER", "adimoveis")
+AZURE_SQL_PASSWORD = os.getenv("AZURE_SQL_PASSWORD", "")
 REQUEST_DELAY_MIN = float(os.getenv("REQUEST_DELAY_MIN", "2.0"))
 REQUEST_DELAY_MAX = float(os.getenv("REQUEST_DELAY_MAX", "4.0"))
 
