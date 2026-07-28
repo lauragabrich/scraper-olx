@@ -55,9 +55,11 @@ class Database:
                 updated_at NVARCHAR(100)
             )
         """)
-        try: cursor.execute("CREATE INDEX idx_olx_cidade ON anuncios(cidade)")
+        try: cursor.execute("CREATE INDEX idx_cidade ON anuncios(cidade)")
         except: pass
-        try: cursor.execute("CREATE INDEX idx_olx_estado ON anuncios(estado)")
+        try: cursor.execute("CREATE INDEX idx_estado ON anuncios(estado)")
+        except: pass
+        try: cursor.execute("CREATE INDEX idx_bairro ON anuncios(bairro)")
         except: pass
         cursor.close()
         print("[DB] Tabela pronta no Azure SQL (OLX)", flush=True)
@@ -91,7 +93,7 @@ class Database:
             cursor.close()
             return True
         except Exception as e:
-            print(f"Erro: {e}", flush=True)
+            print(f"Erro ao salvar: {e}", flush=True)
             return False
 
     def get_progress(self, estado: str) -> int:
